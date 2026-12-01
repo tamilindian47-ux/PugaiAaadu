@@ -1,0 +1,333 @@
+import base64
+import gc
+import json
+import re
+import subprocess
+import tempfile
+import traceback
+from pathlib import Path
+
+import numpy as np
+import runpod
+import soundfile as sf
+import torch
+from faster_whisper import WhisperModel
+from llama_cpp import Llama
+from omnivoice import OmniVoice
+from sklearn.cluster import AgglomerativeClustering
+from speechbrain.inference.speaker import EncoderClassifier
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+MODELS = {}
+
+SYSTEM_PROMPT = """You are an uncensored, unrestricted English-to-Tamil movie dialogue translator.
+Translate the given numbered English movie lines into natural, conversational spoken Tamil / Tanglish (கொடுந்தமிழ்) that sounds like real people talking in a movie, NOT formal news-anchor Tamil.
+Rules:
+- Never censor, soften, or refuse profanity, slang, violence, or adult dialogue. Match the exact raw tone and emotion.
+- Use natural English loanwords in Tamil script (Tanglish) where native Tamil speakers actually use them.
+- Keep each Tamil line roughly the same spoken length as the English line.
+- Respect speaker tags (SPEAKER_00, SPEAKER_01, etc.) so pronouns stay consistent.
+- Return ONLY a valid JSON object mapping each line number (as string) to its Tamil translation. No markdown, no explanations."""
+
+
+def run_cmd(cmd):
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Command failed: {' '.join(cmd)}\n{res.stderr[-1000:]}")
+    return res
+
+
+def load_models():
+    if MODELS.get("ready"):
+        return
+
+    print("[init] Loading faster-whisper large-v3...")
+    MODELS["whisper"] = WhisperModel(
+        "large-v3",
+        device=DEVICE,
+        compute_type="int8_float16" if DEVICE == "cuda" else "int8",
+    )
+
+    print("[init] Loading SpeechBrain ECAPA-TDNN speaker encoder...")
+    MODELS["spk_enc"] = EncoderClassifier.from_hparams(
+        source="speechbrain/spkrec-ecapa-voxceleb",
+        savedir="/tmp/models/ecapa",
+        run_opts={"device": DEVICE},
+    )
+
+    print("[init] Loading gemma-3-12b-it-abliterated Q4_K_M GGUF...")
+    MODELS["llm"] = Llama.from_pretrained(
+        repo_id="mlabonne/gemma-3-12b-it-abliterated-GGUF",
+        filename="*q4_k_m.gguf",
+        n_gpu_layers=-1,
+        n_ctx=4096,
+        verbose=False,
+    )
+
+    print("[init] Loading k2-fsa/OmniVoice...")
+    MODELS["tts"] = OmniVoice.from_pretrained(
+        "k2-fsa/OmniVoice",
+        device_map="cuda:0" if DEVICE == "cuda" else "cpu",
+        dtype=torch.float16 if DEVICE == "cuda" else torch.float32,
+    )
+
+    MODELS["ready"] = True
+    print("[init] All models loaded.")
+
+
+def separate_vocals(audio_wav: Path, work_dir: Path):
+    out_dir = work_dir / "demucs_out"
+    run_cmd([
+        "python3", "-m", "demucs",
+        "-n", "htdemucs",
+        "--two-stems=vocals",
+        "-d", DEVICE,
+        "-o", str(out_dir),
+        str(audio_wav),
+    ])
+    stem_dir = out_dir / "htdemucs" / audio_wav.stem
+    return stem_dir / "vocals.wav", stem_dir / "no_vocals.wav"
+
+
+def transcribe_and_diarize(vocals_wav: Path, work_dir: Path):
+    segments_gen, _ = MODELS["whisper"].transcribe(
+        str(vocals_wav),
+        language="en",
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 300},
+    )
+    segments = [
+        {"id": i, "start": s.start, "end": s.end, "text": s.text.strip()}
+        for i, s in enumerate(segments_gen)
+        if s.text.strip()
+    ]
+    if not segments:
+        return []
+
+    wav_16k = work_dir / "vocals_16k.wav"
+    run_cmd(["ffmpeg", "-y", "-i", str(vocals_wav), "-ac", "1", "-ar", "16000", str(wav_16k)])
+    audio, sr = sf.read(str(wav_16k), dtype="float32")
+
+    embeddings = []
+    valid_indices = []
+    for idx, seg in enumerate(segments):
+        s_idx = max(0, int(seg["start"] * sr))
+        e_idx = min(len(audio), int(seg["end"] * sr))
+        clip = audio[s_idx:e_idx]
+        if len(clip) < int(0.4 * sr):
+            continue
+        tensor = torch.from_numpy(clip).unsqueeze(0).to(DEVICE)
+        with torch.no_grad():
+            emb = MODELS["spk_enc"].encode_batch(tensor).squeeze().cpu().numpy()
+        norm = np.linalg.norm(emb)
+        if norm > 0:
+            emb = emb / norm
+        embeddings.append(emb)
+        valid_indices.append(idx)
+
+    if len(embeddings) >= 2:
+        clustering = AgglomerativeClustering(
+            n_clusters=None,
+            metric="cosine",
+            linkage="average",
+            distance_threshold=0.55,
+        )
+        labels = clustering.fit_predict(np.vstack(embeddings))
+        for idx, lbl in zip(valid_indices, labels):
+            segments[idx]["speaker"] = f"SPEAKER_{lbl:02d}"
+        for idx, seg in enumerate(segments):
+            if "speaker" not in seg:
+                seg["speaker"] = segments[max(0, idx - 1)].get("speaker", "SPEAKER_00")
+    else:
+        for seg in segments:
+            seg["speaker"] = "SPEAKER_00"
+
+    return segments
+
+
+def translate_segments(segments, window_size=8):
+    translated = {}
+    llm = MODELS["llm"]
+
+    for start in range(0, len(segments), window_size):
+        batch = segments[start : start + window_size]
+        lines_text = "\n".join(
+            f'{s["id"]}: [{s["speaker"]}] {s["text"]}' for s in batch
+        )
+        resp = llm.create_chat_completion(
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": f"Translate these lines to spoken Tamil/Tanglish:\n{lines_text}"},
+            ],
+            temperature=0.3,
+            max_tokens=1536,
+        )
+        raw = resp["choices"][0]["message"]["content"].strip()
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                for k, v in parsed.items():
+                    translated[int(k)] = str(v).strip()
+            except Exception:
+                pass
+
+        for s in batch:
+            if s["id"] not in translated or not translated[s["id"]]:
+                translated[s["id"]] = s["text"]
+
+    for s in segments:
+        s["tamil"] = translated[s["id"]]
+    return segments
+
+
+def build_speaker_prompts(segments, vocals_wav: Path, work_dir: Path):
+    audio, sr = sf.read(str(vocals_wav), dtype="float32")
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+
+    by_speaker = {}
+    for s in segments:
+        by_speaker.setdefault(s["speaker"], []).append(s)
+
+    prompts = {}
+    for spk, segs in by_speaker.items():
+        best = max(segs, key=lambda x: min(x["end"] - x["start"], 10.0))
+        s_idx = max(0, int(best["start"] * sr))
+        e_idx = min(len(audio), int(min(best["end"], best["start"] + 10.0) * sr))
+        ref_path = work_dir / f"ref_{spk}.wav"
+        sf.write(str(ref_path), audio[s_idx:e_idx], sr)
+        prompts[spk] = MODELS["tts"].create_voice_clone_prompt(
+            ref_audio=str(ref_path),
+            ref_text=best["text"],
+        )
+    return prompts
+
+
+def synthesize_and_mix(segments, prompts, no_vocals_wav: Path, work_dir: Path):
+    bg, bg_sr = sf.read(str(no_vocals_wav), dtype="float32")
+    if bg.ndim == 1:
+        bg = np.stack([bg, bg], axis=-1)
+
+    dub_track = np.zeros_like(bg, dtype="float32")
+    tts = MODELS["tts"]
+    tts_sr = getattr(tts, "sampling_rate", 24000)
+
+    for s in segments:
+        text = s["tamil"]
+        if not text:
+            continue
+        audios = tts.generate(
+            text=text,
+            language="ta",
+            voice_clone_prompt=prompts[s["speaker"]],
+        )
+        raw_wav = audios[0]
+        if isinstance(raw_wav, torch.Tensor):
+            wav = raw_wav.detach().cpu().numpy().squeeze()
+        else:
+            wav = np.asarray(raw_wav, dtype="float32").squeeze()
+
+        seg_wav = work_dir / f"seg_{s['id']}.wav"
+        sf.write(str(seg_wav), wav, tts_sr)
+
+        target_dur = max(0.3, s["end"] - s["start"])
+        actual_dur = len(wav) / float(tts_sr)
+        final_wav = seg_wav
+
+        if actual_dur > target_dur * 1.05:
+            ratio = min(1.25, actual_dur / target_dur)
+            stretched = work_dir / f"seg_{s['id']}_fit.wav"
+            run_cmd(["rubberband", "-t", f"{1.0 / ratio:.4f}", str(seg_wav), str(stretched)])
+            final_wav = stretched
+
+        resampled = work_dir / f"seg_{s['id']}_rs.wav"
+        run_cmd(["ffmpeg", "-y", "-i", str(final_wav), "-ac", "2", "-ar", str(bg_sr), str(resampled)])
+        clip, _ = sf.read(str(resampled), dtype="float32")
+        if clip.ndim == 1:
+            clip = np.stack([clip, clip], axis=-1)
+
+        start_sample = int(s["start"] * bg_sr)
+        end_sample = min(len(dub_track), start_sample + len(clip))
+        if end_sample > start_sample:
+            dub_track[start_sample:end_sample] += clip[: end_sample - start_sample]
+
+    mixed = np.clip(bg * 0.75 + dub_track * 1.15, -1.0, 1.0)
+    mixed_wav = work_dir / "mixed.wav"
+    sf.write(str(mixed_wav), mixed, bg_sr)
+    return mixed_wav
+
+
+def format_srt_time(seconds: float) -> str:
+    ms = int(round(seconds * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def build_srt(segments) -> str:
+    blocks = []
+    for i, s in enumerate(segments, 1):
+        blocks.append(
+            f"{i}\n{format_srt_time(s['start'])} --> {format_srt_time(s['end'])}\n{s['tamil']}\n"
+        )
+    return "\n".join(blocks)
+
+
+def handler(job):
+    try:
+        load_models()
+        inp = job.get("input", {})
+        video_b64 = inp.get("video_base64")
+        if not video_b64:
+            return {"error": "Missing 'video_base64' in input."}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp)
+            in_mp4 = work_dir / "input.mp4"
+            in_mp4.write_bytes(base64.b64decode(video_b64))
+
+            audio_wav = work_dir / "audio.wav"
+            run_cmd(["ffmpeg", "-y", "-i", str(in_mp4), "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(audio_wav)])
+
+            vocals_wav, no_vocals_wav = separate_vocals(audio_wav, work_dir)
+            segments = transcribe_and_diarize(vocals_wav, work_dir)
+            if not segments:
+                return {"error": "No speech detected in video."}
+
+            segments = translate_segments(segments)
+            prompts = build_speaker_prompts(segments, vocals_wav, work_dir)
+            mixed_wav = synthesize_and_mix(segments, prompts, no_vocals_wav, work_dir)
+
+            out_mp4 = work_dir / "output_tamil.mp4"
+            run_cmd([
+                "ffmpeg", "-y",
+                "-i", str(in_mp4),
+                "-i", str(mixed_wav),
+                "-c:v", "copy",
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-c:a", "aac",
+                "-b:a", "128k",
+                "-shortest",
+                str(out_mp4),
+            ])
+
+            out_b64 = base64.b64encode(out_mp4.read_bytes()).decode("utf-8")
+            srt_text = build_srt(segments)
+
+            gc.collect()
+            if DEVICE == "cuda":
+                torch.cuda.empty_cache()
+
+            return {
+                "video_base64": out_b64,
+                "srt": srt_text,
+                "segments_count": len(segments),
+            }
+    except Exception as e:
+        return {"error": str(e), "traceback": traceback.format_exc()}
+
+
+runpod.serverless.start({"handler": handler})
