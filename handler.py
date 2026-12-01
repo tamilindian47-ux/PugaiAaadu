@@ -12,10 +12,10 @@ import runpod
 import soundfile as sf
 import torch
 from faster_whisper import WhisperModel
-from llama_cpp import Llama
 from omnivoice import OmniVoice
 from sklearn.cluster import AgglomerativeClustering
 from speechbrain.inference.speaker import EncoderClassifier
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 MODELS = {}
@@ -55,13 +55,18 @@ def load_models():
         run_opts={"device": DEVICE},
     )
 
-    print("[init] Loading gemma-3-12b-it-abliterated Q4_K_M GGUF...")
-    MODELS["llm"] = Llama.from_pretrained(
-        repo_id="mlabonne/gemma-3-12b-it-abliterated-GGUF",
-        filename="*q4_k_m.gguf",
-        n_gpu_layers=-1,
-        n_ctx=4096,
-        verbose=False,
+    print("[init] Loading mlabonne/gemma-3-12b-it-abliterated (4-bit)...")
+    model_id = "mlabonne/gemma-3-12b-it-abliterated"
+    MODELS["tokenizer"] = AutoTokenizer.from_pretrained(model_id)
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_compute_dtype=torch.float16,
+        bnb_4bit_quant_type="nf4",
+    )
+    MODELS["llm"] = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        quantization_config=bnb_cfg,
+        device_map="auto",
     )
 
     print("[init] Loading k2-fsa/OmniVoice...")
@@ -148,21 +153,27 @@ def transcribe_and_diarize(vocals_wav: Path, work_dir: Path):
 def translate_segments(segments, window_size=8):
     translated = {}
     llm = MODELS["llm"]
+    tok = MODELS["tokenizer"]
 
     for start in range(0, len(segments), window_size):
         batch = segments[start : start + window_size]
         lines_text = "\n".join(
             f'{s["id"]}: [{s["speaker"]}] {s["text"]}' for s in batch
         )
-        resp = llm.create_chat_completion(
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": f"Translate these lines to spoken Tamil/Tanglish:\n{lines_text}"},
-            ],
-            temperature=0.3,
-            max_tokens=1536,
-        )
-        raw = resp["choices"][0]["message"]["content"].strip()
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"Translate these lines to spoken Tamil/Tanglish:\n{lines_text}"},
+        ]
+        prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = tok(prompt, return_tensors="pt").to(llm.device)
+        with torch.no_grad():
+            out = llm.generate(
+                **inputs,
+                max_new_tokens=1536,
+                temperature=0.3,
+                do_sample=True,
+            )
+        raw = tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
         match = re.search(r"\{.*\}", raw, re.DOTALL)
         if match:
             try:
