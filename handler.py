@@ -27,7 +27,7 @@ Rules:
 - Use natural English loanwords in Tamil script (Tanglish) where native Tamil speakers actually use them.
 - Keep each Tamil line roughly the same spoken length as the English line.
 - Respect speaker tags (SPEAKER_00, SPEAKER_01, etc.) so pronouns stay consistent.
-- Return ONLY a valid JSON object mapping each line number (as string) to its Tamil translation. No markdown, no explanations."""
+- Return ONLY a valid JSON object mapping each line number (as string) to its Tamil translation. No markdown, no explanations. """
 
 
 def run_cmd(cmd):
