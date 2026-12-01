@@ -1,0 +1,10 @@
+runpod>=1.7.0
+faster-whisper>=1.1.0
+demucs>=4.0.1
+speechbrain>=1.0.2
+scikit-learn>=1.5.0
+omnivoice>=0.1.0
+huggingface-hub>=0.26.0
+soundfile>=0.12.1
+numpy>=1.26.0,<2.1.0
+scipy>=1.13.0  
