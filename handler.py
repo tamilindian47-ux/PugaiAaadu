@@ -6,6 +6,7 @@ import re
 import subprocess
 import tempfile
 import traceback
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -160,12 +161,18 @@ def call_openrouter(dialogue: str, api_key: str, model: str) -> str:
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
+            "HTTP-Referer": "https://runpod.io",
             "X-Title": "Tamil Video Dubber",
+            "User-Agent": "Mozilla/5.0",
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"OpenRouter HTTP {e.code} for model '{model}': {body}")
 
     if "error" in data:
         raise RuntimeError(f"OpenRouter error: {data['error']}")
