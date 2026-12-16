@@ -1,6 +1,5 @@
 import base64
 import gc
-import json
 import re
 import subprocess
 import tempfile
@@ -27,7 +26,8 @@ Rules:
 - Use natural English loanwords in Tamil script (Tanglish) where native Tamil speakers actually use them.
 - Keep each Tamil line roughly the same spoken length as the English line.
 - Respect speaker tags (SPEAKER_00, SPEAKER_01, etc.) so pronouns stay consistent.
-- Return ONLY a valid JSON object mapping each line number (as string) to its Tamil translation. No markdown, no explanations. """
+- Output ONLY one line per input in this exact format: ID ||| Tamil translation
+- Do NOT output JSON, markdown, speaker tags, or explanations."""
 
 
 def run_cmd(cmd):
@@ -60,7 +60,7 @@ def load_models():
     MODELS["tokenizer"] = AutoTokenizer.from_pretrained(model_id)
     bnb_cfg = BitsAndBytesConfig(
         load_in_4bit=True,
-        bnb_4bit_compute_dtype=torch.float16,
+        bnb_4bit_compute_dtype=torch.bfloat16,
         bnb_4bit_quant_type="nf4",
     )
     MODELS["llm"] = AutoModelForCausalLM.from_pretrained(
@@ -150,15 +150,16 @@ def transcribe_and_diarize(vocals_wav: Path, work_dir: Path):
     return segments
 
 
-def translate_segments(segments, window_size=8):
+def translate_segments(segments, window_size=4):
     translated = {}
+    fallback_count = 0
     llm = MODELS["llm"]
     tok = MODELS["tokenizer"]
 
     for start in range(0, len(segments), window_size):
         batch = segments[start : start + window_size]
         lines_text = "\n".join(
-            f'{s["id"]}: [{s["speaker"]}] {s["text"]}' for s in batch
+            f'{s["id"]} ||| [{s["speaker"]}] {s["text"]}' for s in batch
         )
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -169,24 +170,27 @@ def translate_segments(segments, window_size=8):
         with torch.no_grad():
             out = llm.generate(
                 **inputs,
-                max_new_tokens=1536,
+                max_new_tokens=1024,
                 temperature=0.3,
                 do_sample=True,
             )
         raw = tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
-        match = re.search(r"\{.*\}", raw, re.DOTALL)
-        if match:
-            try:
-                parsed = json.loads(match.group(0))
-                for k, v in parsed.items():
-                    translated[int(k)] = str(v).strip()
-            except Exception:
-                pass
+
+        for line in raw.splitlines():
+            m = re.match(r"^\s*(\d+)\s*(?:\|\|\||:)\s*(.+)$", line)
+            if m:
+                seg_id = int(m.group(1))
+                text = re.sub(r"^\[SPEAKER_\d+\]\s*", "", m.group(2)).strip()
+                if text:
+                    translated[seg_id] = text
 
         for s in batch:
             if s["id"] not in translated or not translated[s["id"]]:
+                print(f"[translate] Missed segment {s['id']}. RAW:\n{raw[:600]}")
                 translated[s["id"]] = s["text"]
+                fallback_count += 1
 
+    print(f"[translate] Done: {len(segments) - fallback_count}/{len(segments)} translated.")
     for s in segments:
         s["tamil"] = translated[s["id"]]
     return segments
