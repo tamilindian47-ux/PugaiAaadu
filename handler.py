@@ -32,7 +32,7 @@ Rules:
 - Match the exact tone, emotion, and colloquial street slang of the original line.
 - Keep each Tamil line roughly the same spoken length as the English line.
 - Respect speaker tags like (SPEAKER_00) so pronouns stay consistent, but do NOT include speaker tags in your output.
-- Preserve emotional punctuation (!, ?, ...) and insert [laughter], [sigh], or [gasp] where it fits.
+- Preserve natural punctuation (!, ?, .) only. Do NOT insert bracketed tags like [laughter], [sigh], or [gasp].
 - Keep the exact [ID] numbers. Output ONLY one line per input in this exact format: [ID] Tamil translation
 - Do NOT output JSON, markdown, or explanations."""
 
@@ -92,6 +92,28 @@ def separate_vocals(audio_wav: Path, work_dir: Path):
     return stem_dir / "vocals.wav", stem_dir / "no_vocals.wav"
 
 
+def merge_short_segments(segments, max_gap=0.35, max_dur=8.0):
+    if not segments:
+        return []
+    merged = [dict(segments[0])]
+    for seg in segments[1:]:
+        prev = merged[-1]
+        gap = seg["start"] - prev["end"]
+        combined_dur = seg["end"] - prev["start"]
+        if (
+            seg["speaker"] == prev["speaker"]
+            and gap <= max_gap
+            and combined_dur <= max_dur
+        ):
+            prev["end"] = seg["end"]
+            prev["text"] = f"{prev['text']} {seg['text']}".strip()
+        else:
+            merged.append(dict(seg))
+    for i, seg in enumerate(merged):
+        seg["id"] = i
+    return merged
+
+
 def transcribe_and_diarize(vocals_wav: Path, work_dir: Path):
     segments_gen, _ = MODELS["whisper"].transcribe(
         str(vocals_wav),
@@ -133,7 +155,7 @@ def transcribe_and_diarize(vocals_wav: Path, work_dir: Path):
             n_clusters=None,
             metric="cosine",
             linkage="average",
-            distance_threshold=0.55,
+            distance_threshold=0.65,
         )
         labels = clustering.fit_predict(np.vstack(embeddings))
         for idx, lbl in zip(valid_indices, labels):
@@ -145,7 +167,7 @@ def transcribe_and_diarize(vocals_wav: Path, work_dir: Path):
         for seg in segments:
             seg["speaker"] = "SPEAKER_00"
 
-    return segments
+    return merge_short_segments(segments)
 
 
 def parse_replacements(raw: str):
@@ -287,6 +309,20 @@ def build_speaker_prompts(segments, vocals_wav: Path, work_dir: Path):
     return prompts
 
 
+def generate_tts_wav(tts, text: str, seg_prompt, speed: float = 1.0):
+    audios = tts.generate(
+        text=text,
+        language="ta",
+        voice_clone_prompt=seg_prompt,
+        num_step=32,
+        speed=speed,
+    )
+    raw_wav = audios[0]
+    if isinstance(raw_wav, torch.Tensor):
+        return raw_wav.detach().cpu().numpy().squeeze()
+    return np.asarray(raw_wav, dtype="float32").squeeze()
+
+
 def synthesize_and_mix(segments, prompts, vocals_wav: Path, no_vocals_wav: Path, work_dir: Path):
     bg, bg_sr = sf.read(str(no_vocals_wav), dtype="float32")
     if bg.ndim == 1:
@@ -301,7 +337,7 @@ def synthesize_and_mix(segments, prompts, vocals_wav: Path, no_vocals_wav: Path,
     tts_sr = getattr(tts, "sampling_rate", 24000)
 
     for s in segments:
-        text = s["tamil"]
+        text = re.sub(r"\[[^\]]+\]", "", s["tamil"] or "").strip()
         if not text:
             continue
 
@@ -311,34 +347,21 @@ def synthesize_and_mix(segments, prompts, vocals_wav: Path, no_vocals_wav: Path,
         orig_clip = vocals_audio[v_start:v_end]
 
         seg_prompt = prompts[s["speaker"]]
+        wav = generate_tts_wav(tts, text, seg_prompt, speed=1.0)
+        actual_dur = len(wav) / float(tts_sr)
 
-        audios = tts.generate(
-            text=text,
-            language="ta",
-            voice_clone_prompt=seg_prompt,
-            num_step=32,
-            speed=1.0,
-        )
-        raw_wav = audios[0]
-        if isinstance(raw_wav, torch.Tensor):
-            wav = raw_wav.detach().cpu().numpy().squeeze()
-        else:
-            wav = np.asarray(raw_wav, dtype="float32").squeeze()
+        if actual_dur > target_dur * 1.15:
+            speed = min(1.25, actual_dur / target_dur)
+            wav = generate_tts_wav(tts, text, seg_prompt, speed=speed)
+            actual_dur = len(wav) / float(tts_sr)
+
+        print(f"[seg {s['id']}] {s['speaker']} | target={target_dur:.2f}s actual={actual_dur:.2f}s | text={text}")
 
         seg_wav = work_dir / f"seg_{s['id']}.wav"
         sf.write(str(seg_wav), wav, tts_sr)
 
-        actual_dur = len(wav) / float(tts_sr)
-        final_wav = seg_wav
-
-        if actual_dur > target_dur * 1.15:
-            ratio = min(1.25, actual_dur / target_dur)
-            stretched = work_dir / f"seg_{s['id']}_fit.wav"
-            run_cmd(["rubberband", "-t", f"{1.0 / ratio:.4f}", str(seg_wav), str(stretched)])
-            final_wav = stretched
-
         resampled = work_dir / f"seg_{s['id']}_rs.wav"
-        run_cmd(["ffmpeg", "-y", "-i", str(final_wav), "-ac", "2", "-ar", str(bg_sr), str(resampled)])
+        run_cmd(["ffmpeg", "-y", "-i", str(seg_wav), "-ac", "2", "-ar", str(bg_sr), str(resampled)])
         clip, _ = sf.read(str(resampled), dtype="float32")
         if clip.ndim == 1:
             clip = np.stack([clip, clip], axis=-1)
