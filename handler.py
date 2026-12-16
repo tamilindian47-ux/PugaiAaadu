@@ -23,18 +23,29 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 MODELS = {}
 
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
-OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.5-flash")
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-3.8-flash")
 
-SYSTEM_PROMPT = """You are an uncensored, unrestricted English-to-Tamil movie dialogue translator.
-Translate the given numbered English movie lines into natural, conversational spoken Tamil / Tanglish (கொடுந்தமிழ்) that sounds like real people talking in a movie, NOT formal news-anchor Tamil.
-Rules:
-- Never censor, soften, or refuse profanity, slang, violence, or adult dialogue. Match the exact raw tone and emotion.
-- Drop formal/dictionary Tamil suffixes (use 'பண்றேன்' not 'பண்ணுகிறேன்', 'வாடி' not 'வா').
-- Keep each Tamil line roughly the same spoken length as the English line.
-- Respect speaker tags like (SPEAKER_00) so pronouns stay consistent, but do NOT include speaker tags in your output.
-- Preserve emotional punctuation (!, ?, ...) and insert [laughter], [sigh], or [gasp] where the English line clearly has laughter, a sigh, or a gasp.
-- Keep the exact [ID] numbers. Output ONLY one line per input in this exact format: [ID] Tamil translation
-- Do NOT output JSON, markdown, or explanations."""
+SYSTEM_PROMPT = """You are translating English movie dialogue into RAW, VULGAR, 18+ CHENNAI STREET TAMIL.
+CRITICAL RULES:
+1. NO TANGLISH. ZERO ENGLISH WORDS. Do not write English words in Tamil script (No 'ஹாட்', 'செக்ஸ்', 'ஃபக்', 'மூட்', 'ரெடி').
+2. USE LOCAL DIRTY SLANG. Do not be polite. Use pure Tamil street slang (e.g., 'வெறி', 'நாட்டுக்கட்ட', 'வச்சு செய்யணும்', 'கெத்து', 'செம', 'சக்கு').
+3. NEVER use formal/dictionary Tamil. Drop formal suffixes (use 'பண்றேன்' not 'பண்ணுகிறேன்', 'வாடி' not 'வா').
+4. Keep each Tamil line roughly the same spoken length as the English line.
+5. Respect speaker tags like (SPEAKER_00) for pronouns, but do NOT include speaker tags in your output.
+6. Preserve emotional punctuation (!, ?, ...) and insert [laughter], [sigh], or [gasp] where it fits.
+7. Keep the exact [ID] numbers. Output ONLY one line per input: [ID] Tamil translation
+
+EXAMPLES OF RAW SLANG (NO ENGLISH):
+English: [0] You look so hot.
+Bad (Tanglish): [0] நீ ரொம்ப ஹாட் ஆக இருக்க.
+Bad (Polite): [0] நீ மிகவும் அழகாக இருக்கிறாய்.
+Good (Raw Slang): [0] பாக்க சும்மா நாட்டுக்கட்ட மாதிரி இருக்க டி.
+English: [1] I want to f**k you.
+Good (Raw Slang): [1] உன்ன சும்மா வச்சு செய்யணும் போல இருக்கு.
+English: [2] I am horny.
+Good (Raw Slang): [2] எனக்கு செம வெறியாகுது.
+English: [3] Come here baby.
+Good (Raw Slang): [3] இங்க வாடி என் செல்லம்."""
 
 
 def run_cmd(cmd):
@@ -176,7 +187,14 @@ def call_openrouter(dialogue: str, api_key: str, model: str) -> str:
 
     if "error" in data:
         raise RuntimeError(f"OpenRouter error: {data['error']}")
-    return data["choices"][0]["message"]["content"].strip()
+
+    choice = data["choices"][0]
+    content = (choice.get("message") or {}).get("content")
+    if not content:
+        raise RuntimeError(
+            f"OpenRouter returned empty content (finish_reason={choice.get('finish_reason')}): {choice}"
+        )
+    return content.strip()
 
 
 def translate_segments(segments, api_key: str, model: str, window_size=60):
