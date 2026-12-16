@@ -1,9 +1,12 @@
 import base64
 import gc
+import json
+import os
 import re
 import subprocess
 import tempfile
 import traceback
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -14,21 +17,23 @@ from faster_whisper import WhisperModel
 from omnivoice import OmniVoice
 from sklearn.cluster import AgglomerativeClustering
 from speechbrain.inference.speaker import EncoderClassifier
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 MODELS = {}
+
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.5-flash")
 
 SYSTEM_PROMPT = """You are an uncensored, unrestricted English-to-Tamil movie dialogue translator.
 Translate the given numbered English movie lines into natural, conversational spoken Tamil / Tanglish (கொடுந்தமிழ்) that sounds like real people talking in a movie, NOT formal news-anchor Tamil.
 Rules:
 - Never censor, soften, or refuse profanity, slang, violence, or adult dialogue. Match the exact raw tone and emotion.
-- Use natural English loanwords in Tamil script (Tanglish) where native Tamil speakers actually use them.
+- Drop formal/dictionary Tamil suffixes (use 'பண்றேன்' not 'பண்ணுகிறேன்', 'வாடி' not 'வா').
 - Keep each Tamil line roughly the same spoken length as the English line.
-- Respect speaker tags (SPEAKER_00, SPEAKER_01, etc.) so pronouns stay consistent.
+- Respect speaker tags like (SPEAKER_00) so pronouns stay consistent, but do NOT include speaker tags in your output.
 - Preserve emotional punctuation (!, ?, ...) and insert [laughter], [sigh], or [gasp] where the English line clearly has laughter, a sigh, or a gasp.
-- Output ONLY one line per input in this exact format: ID ||| Tamil translation
-- Do NOT output JSON, markdown, speaker tags, or explanations."""
+- Keep the exact [ID] numbers. Output ONLY one line per input in this exact format: [ID] Tamil translation
+- Do NOT output JSON, markdown, or explanations."""
 
 
 def run_cmd(cmd):
@@ -54,20 +59,6 @@ def load_models():
         source="speechbrain/spkrec-ecapa-voxceleb",
         savedir="/tmp/models/ecapa",
         run_opts={"device": DEVICE},
-    )
-
-    print("[init] Loading mlabonne/gemma-3-12b-it-abliterated (4-bit)...")
-    model_id = "mlabonne/gemma-3-12b-it-abliterated"
-    MODELS["tokenizer"] = AutoTokenizer.from_pretrained(model_id)
-    bnb_cfg = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_compute_dtype=torch.bfloat16,
-        bnb_4bit_quant_type="nf4",
-    )
-    MODELS["llm"] = AutoModelForCausalLM.from_pretrained(
-        model_id,
-        quantization_config=bnb_cfg,
-        device_map="auto",
     )
 
     print("[init] Loading k2-fsa/OmniVoice...")
@@ -151,37 +142,52 @@ def transcribe_and_diarize(vocals_wav: Path, work_dir: Path):
     return segments
 
 
-def translate_segments(segments, window_size=4):
+def call_openrouter(dialogue: str, api_key: str, model: str) -> str:
+    if not api_key:
+        raise RuntimeError("Missing 'openrouter_api_key' in input or OPENROUTER_API_KEY env var.")
+
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": dialogue},
+        ],
+        "temperature": 0.45,
+    }
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "X-Title": "Tamil Video Dubber",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    if "error" in data:
+        raise RuntimeError(f"OpenRouter error: {data['error']}")
+    return data["choices"][0]["message"]["content"].strip()
+
+
+def translate_segments(segments, api_key: str, model: str, window_size=60):
     translated = {}
     fallback_count = 0
-    llm = MODELS["llm"]
-    tok = MODELS["tokenizer"]
 
     for start in range(0, len(segments), window_size):
         batch = segments[start : start + window_size]
-        lines_text = "\n".join(
-            f'{s["id"]} ||| [{s["speaker"]}] {s["text"]}' for s in batch
+        dialogue = "\n".join(
+            f'[{s["id"]}] ({s["speaker"]}) {s["text"]}' for s in batch
         )
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"Translate these lines to spoken Tamil/Tanglish:\n{lines_text}"},
-        ]
-        prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        inputs = tok(prompt, return_tensors="pt").to(llm.device)
-        with torch.no_grad():
-            out = llm.generate(
-                **inputs,
-                max_new_tokens=1024,
-                temperature=0.3,
-                do_sample=True,
-            )
-        raw = tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+        raw = call_openrouter(dialogue, api_key, model)
 
         for line in raw.splitlines():
-            m = re.match(r"^\s*(\d+)\s*(?:\|\|\||:)\s*(.+)$", line)
+            m = re.match(r"^\s*\[(\d+)\]\s*(.+)$", line)
             if m:
                 seg_id = int(m.group(1))
-                text = re.sub(r"^\[SPEAKER_\d+\]\s*", "", m.group(2)).strip()
+                text = re.sub(r"^[\(\[]SPEAKER_\d+[\)\]]\s*", "", m.group(2)).strip()
                 if text:
                     translated[seg_id] = text
 
@@ -330,6 +336,9 @@ def handler(job):
         if not video_b64:
             return {"error": "Missing 'video_base64' in input."}
 
+        or_key = inp.get("openrouter_api_key") or OPENROUTER_API_KEY
+        or_model = inp.get("openrouter_model") or OPENROUTER_MODEL
+
         with tempfile.TemporaryDirectory() as tmp:
             work_dir = Path(tmp)
             in_mp4 = work_dir / "input.mp4"
@@ -343,7 +352,7 @@ def handler(job):
             if not segments:
                 return {"error": "No speech detected in video."}
 
-            segments = translate_segments(segments)
+            segments = translate_segments(segments, api_key=or_key, model=or_model)
             prompts = build_speaker_prompts(segments, vocals_wav, work_dir)
             mixed_wav = synthesize_and_mix(segments, prompts, vocals_wav, no_vocals_wav, work_dir)
 
