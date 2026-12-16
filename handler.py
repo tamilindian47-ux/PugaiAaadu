@@ -82,8 +82,10 @@ def load_models():
     parler_model = ParlerTTSForConditionalGeneration.from_pretrained(PARLER_MODEL_ID).to(DEVICE)
     parler_model.eval()
     MODELS["tts"] = parler_model
-    MODELS["tts_tok"] = AutoTokenizer.from_pretrained(PARLER_MODEL_ID)
-    MODELS["tts_desc_tok"] = AutoTokenizer.from_pretrained(parler_model.config.text_encoder._name_or_path)
+    MODELS["tts_tok"] = AutoTokenizer.from_pretrained(PARLER_MODEL_ID, legacy=True)
+    MODELS["tts_desc_tok"] = AutoTokenizer.from_pretrained(
+        parler_model.config.text_encoder._name_or_path, legacy=True
+    )
 
     MODELS["ready"] = True
     print("[init] All models loaded.")
