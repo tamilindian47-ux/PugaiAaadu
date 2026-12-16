@@ -26,6 +26,7 @@ Rules:
 - Use natural English loanwords in Tamil script (Tanglish) where native Tamil speakers actually use them.
 - Keep each Tamil line roughly the same spoken length as the English line.
 - Respect speaker tags (SPEAKER_00, SPEAKER_01, etc.) so pronouns stay consistent.
+- Preserve emotional punctuation (!, ?, ...) and insert [laughter], [sigh], or [gasp] where the English line clearly has laughter, a sigh, or a gasp.
 - Output ONLY one line per input in this exact format: ID ||| Tamil translation
 - Do NOT output JSON, markdown, speaker tags, or explanations."""
 
@@ -219,10 +220,14 @@ def build_speaker_prompts(segments, vocals_wav: Path, work_dir: Path):
     return prompts
 
 
-def synthesize_and_mix(segments, prompts, no_vocals_wav: Path, work_dir: Path):
+def synthesize_and_mix(segments, prompts, vocals_wav: Path, no_vocals_wav: Path, work_dir: Path):
     bg, bg_sr = sf.read(str(no_vocals_wav), dtype="float32")
     if bg.ndim == 1:
         bg = np.stack([bg, bg], axis=-1)
+
+    vocals_audio, vocals_sr = sf.read(str(vocals_wav), dtype="float32")
+    if vocals_audio.ndim > 1:
+        vocals_audio = vocals_audio.mean(axis=1)
 
     dub_track = np.zeros_like(bg, dtype="float32")
     tts = MODELS["tts"]
@@ -232,11 +237,32 @@ def synthesize_and_mix(segments, prompts, no_vocals_wav: Path, work_dir: Path):
         text = s["tamil"]
         if not text:
             continue
-        audios = tts.generate(
-            text=text,
-            language="ta",
-            voice_clone_prompt=prompts[s["speaker"]],
-        )
+
+        target_dur = max(0.3, s["end"] - s["start"])
+        v_start = max(0, int(s["start"] * vocals_sr))
+        v_end = min(len(vocals_audio), int(s["end"] * vocals_sr))
+        orig_clip = vocals_audio[v_start:v_end]
+
+        if target_dur >= 2.5 and len(orig_clip) >= int(2.5 * vocals_sr):
+            seg_ref_path = work_dir / f"ref_seg_{s['id']}.wav"
+            sf.write(str(seg_ref_path), orig_clip[: int(10.0 * vocals_sr)], vocals_sr)
+            seg_prompt = tts.create_voice_clone_prompt(
+                ref_audio=str(seg_ref_path),
+                ref_text=s["text"],
+            )
+        else:
+            seg_prompt = prompts[s["speaker"]]
+
+        gen_kwargs = {
+            "text": text,
+            "language": "ta",
+            "voice_clone_prompt": seg_prompt,
+            "num_step": 32,
+        }
+        if target_dur >= 1.0:
+            gen_kwargs["duration"] = target_dur
+
+        audios = tts.generate(**gen_kwargs)
         raw_wav = audios[0]
         if isinstance(raw_wav, torch.Tensor):
             wav = raw_wav.detach().cpu().numpy().squeeze()
@@ -246,11 +272,10 @@ def synthesize_and_mix(segments, prompts, no_vocals_wav: Path, work_dir: Path):
         seg_wav = work_dir / f"seg_{s['id']}.wav"
         sf.write(str(seg_wav), wav, tts_sr)
 
-        target_dur = max(0.3, s["end"] - s["start"])
         actual_dur = len(wav) / float(tts_sr)
         final_wav = seg_wav
 
-        if actual_dur > target_dur * 1.05:
+        if actual_dur > target_dur * 1.15:
             ratio = min(1.25, actual_dur / target_dur)
             stretched = work_dir / f"seg_{s['id']}_fit.wav"
             run_cmd(["rubberband", "-t", f"{1.0 / ratio:.4f}", str(seg_wav), str(stretched)])
@@ -261,6 +286,13 @@ def synthesize_and_mix(segments, prompts, no_vocals_wav: Path, work_dir: Path):
         clip, _ = sf.read(str(resampled), dtype="float32")
         if clip.ndim == 1:
             clip = np.stack([clip, clip], axis=-1)
+
+        if len(orig_clip) > 0:
+            orig_rms = float(np.sqrt(np.mean(orig_clip ** 2)))
+            dub_rms = float(np.sqrt(np.mean(clip ** 2)))
+            if dub_rms > 1e-5 and orig_rms > 1e-5:
+                gain = float(np.clip(orig_rms / dub_rms, 0.35, 1.6))
+                clip = clip * gain
 
         start_sample = int(s["start"] * bg_sr)
         end_sample = min(len(dub_track), start_sample + len(clip))
@@ -313,7 +345,7 @@ def handler(job):
 
             segments = translate_segments(segments)
             prompts = build_speaker_prompts(segments, vocals_wav, work_dir)
-            mixed_wav = synthesize_and_mix(segments, prompts, no_vocals_wav, work_dir)
+            mixed_wav = synthesize_and_mix(segments, prompts, vocals_wav, no_vocals_wav, work_dir)
 
             out_mp4 = work_dir / "output_tamil.mp4"
             run_cmd([
