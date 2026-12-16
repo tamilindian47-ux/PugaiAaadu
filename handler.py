@@ -226,7 +226,7 @@ def call_openrouter(dialogue: str, api_key: str, model: str) -> str:
     return content.strip()
 
 
-def translate_segments(segments, api_key: str, model: str, window_size=60):
+def translate_segments(segments, api_key: str, model: str, window_size=10):
     translated = {}
     fallback_count = 0
     last_raw = ""
@@ -418,7 +418,7 @@ def handler(job):
                 for s in segments:
                     s["text"] = apply_replacements(s["text"], replace_rules)
 
-            segments = translate_segments(segments, api_key=or_key, model=or_model)
+            segments = translate_segments(segments, api_key=or_key, model=or_model, window_size=10)
             prompts = build_speaker_prompts(segments, vocals_wav, work_dir)
             mixed_wav = synthesize_and_mix(segments, prompts, vocals_wav, no_vocals_wav, work_dir)
 
