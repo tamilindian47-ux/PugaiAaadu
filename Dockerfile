@@ -19,7 +19,7 @@ COPY requirements.txt /app/requirements.txt
 
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /app/requirements.txt && \
-    pip install --no-cache-dir --upgrade torchaudio bitsandbytes accelerate && \
+    pip install --no-cache-dir accelerate && \
     pip uninstall -y torchvision && \
     python3 -c "import torch, torchaudio, faster_whisper, demucs, runpod; from parler_tts import ParlerTTSForConditionalGeneration; from transformers import AutoTokenizer; from speechbrain.inference.speaker import EncoderClassifier; print('ALL IMPORTS OK:', torch.__version__, torchaudio.__version__)"
 
