@@ -17,10 +17,9 @@ WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
 
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r /app/requirements.txt && \
-    pip install --no-cache-dir accelerate && \
-    pip uninstall -y torchvision && \
+RUN pip install --no-cache-dir uv && \
+    uv pip install --system --no-cache -r /app/requirements.txt accelerate && \
+    uv pip uninstall --system torchvision && \
     python3 -c "import torch, torchaudio, faster_whisper, demucs, runpod; from parler_tts import ParlerTTSForConditionalGeneration; from transformers import AutoTokenizer; from speechbrain.inference.speaker import EncoderClassifier; print('ALL IMPORTS OK:', torch.__version__, torchaudio.__version__)"
 
 COPY entrypoint.sh /app/entrypoint.sh
