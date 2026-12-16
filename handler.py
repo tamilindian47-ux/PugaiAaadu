@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import gc
 import json
@@ -10,12 +11,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import edge_tts
 import numpy as np
 import runpod
 import soundfile as sf
 import torch
 from faster_whisper import WhisperModel
-from omnivoice import OmniVoice
 from sklearn.cluster import AgglomerativeClustering
 from speechbrain.inference.speaker import EncoderClassifier
 
@@ -24,6 +25,17 @@ MODELS = {}
 
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-3.8-flash")
+
+FEMALE_TAMIL_VOICES = [
+    "ta-IN-PallaviNeural",
+    "ta-MY-KaniNeural",
+    "ta-LK-SaranyaNeural",
+]
+MALE_TAMIL_VOICES = [
+    "ta-IN-ValluvarNeural",
+    "ta-MY-SuryaNeural",
+    "ta-LK-KumarNeural",
+]
 
 SYSTEM_PROMPT = """You are an English-to-Tamil movie dialogue translator.
 Translate the given numbered English movie lines into natural, conversational spoken Tamil (கொடுந்தமிழ்) that sounds like real people talking in a movie, NOT formal news-anchor Tamil.
@@ -65,13 +77,6 @@ def load_models():
         source="speechbrain/spkrec-ecapa-voxceleb",
         savedir="/tmp/models/ecapa",
         run_opts={"device": DEVICE},
-    )
-
-    print("[init] Loading k2-fsa/OmniVoice...")
-    MODELS["tts"] = OmniVoice.from_pretrained(
-        "k2-fsa/OmniVoice",
-        device_map="cuda:0" if DEVICE == "cuda" else "cpu",
-        dtype=torch.float16 if DEVICE == "cuda" else torch.float32,
     )
 
     MODELS["ready"] = True
@@ -286,69 +291,79 @@ def translate_segments(segments, api_key: str, model: str, window_size=10):
     return segments
 
 
-def build_speaker_prompts(segments, vocals_wav: Path, no_vocals_wav: Path, work_dir: Path):
+def estimate_pitch_hz(clip: np.ndarray, sr: int) -> float:
+    if len(clip) < int(0.1 * sr):
+        return 140.0
+    frame_len = int(0.04 * sr)
+    hop = int(0.02 * sr)
+    min_lag = int(sr / 320)
+    max_lag = int(sr / 75)
+    pitches = []
+    for start in range(0, len(clip) - frame_len, hop):
+        frame = clip[start : start + frame_len]
+        if float(np.sqrt(np.mean(frame ** 2))) < 0.015:
+            continue
+        frame = frame - np.mean(frame)
+        corr = np.correlate(frame, frame, mode="full")[frame_len - 1 :]
+        if corr[0] <= 0:
+            continue
+        search = corr[min_lag : min(max_lag, len(corr))]
+        if len(search) == 0:
+            continue
+        peak_idx = int(np.argmax(search))
+        if search[peak_idx] / corr[0] > 0.35:
+            pitches.append(sr / float(min_lag + peak_idx))
+    return float(np.median(pitches)) if pitches else 140.0
+
+
+def assign_speaker_voices(segments, vocals_wav: Path):
     audio, sr = sf.read(str(vocals_wav), dtype="float32")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
-
-    bg, bg_sr = sf.read(str(no_vocals_wav), dtype="float32")
-    if bg.ndim > 1:
-        bg = bg.mean(axis=1)
 
     by_speaker = {}
     for s in segments:
         by_speaker.setdefault(s["speaker"], []).append(s)
 
-    def clarity_score(seg):
-        dur = min(seg["end"] - seg["start"], 8.0)
-        s_idx = max(0, int(seg["start"] * sr))
-        e_idx = min(len(audio), int((seg["start"] + dur) * sr))
-        v_clip = audio[s_idx:e_idx]
-        if len(v_clip) == 0:
-            return -1.0
-        v_rms = float(np.sqrt(np.mean(v_clip ** 2)))
-        if v_rms < 1e-4:
-            return -1.0
-
-        bs_idx = max(0, int(seg["start"] * bg_sr))
-        be_idx = min(len(bg), int((seg["start"] + dur) * bg_sr))
-        b_clip = bg[bs_idx:be_idx]
-        b_rms = float(np.sqrt(np.mean(b_clip ** 2))) if len(b_clip) > 0 else 0.0
-
-        return (v_rms / (b_rms + 1e-4)) * min(dur, 6.0)
-
-    prompts = {}
-    for spk, segs in by_speaker.items():
-        candidates = [s for s in segs if (s["end"] - s["start"]) >= 2.5] or segs
-        best = max(candidates, key=clarity_score)
-        best_dur = min(best["end"] - best["start"], 8.0)
-        s_idx = max(0, int(best["start"] * sr))
-        e_idx = min(len(audio), int((best["start"] + best_dur) * sr))
-        ref_path = work_dir / f"ref_{spk}.wav"
-        sf.write(str(ref_path), audio[s_idx:e_idx], sr)
-        print(f"[ref] {spk}: seg {best['id']} ({best_dur:.2f}s, score={clarity_score(best):.2f})")
-        prompts[spk] = MODELS["tts"].create_voice_clone_prompt(
-            ref_audio=str(ref_path),
-            ref_text=best["text"],
-        )
-    return prompts
+    voices = {}
+    f_idx = 0
+    m_idx = 0
+    for spk, segs in sorted(by_speaker.items()):
+        clips = []
+        for s in segs[:5]:
+            a = max(0, int(s["start"] * sr))
+            b = min(len(audio), int(s["end"] * sr))
+            if b > a:
+                clips.append(audio[a:b])
+        sample = np.concatenate(clips) if clips else np.zeros(1, dtype="float32")
+        pitch = estimate_pitch_hz(sample, sr)
+        if pitch >= 165.0:
+            voices[spk] = FEMALE_TAMIL_VOICES[f_idx % len(FEMALE_TAMIL_VOICES)]
+            f_idx += 1
+        else:
+            voices[spk] = MALE_TAMIL_VOICES[m_idx % len(MALE_TAMIL_VOICES)]
+            m_idx += 1
+        print(f"[voice] {spk}: pitch={pitch:.1f}Hz -> {voices[spk]}")
+    return voices
 
 
-def generate_tts_wav(tts, text: str, seg_prompt, speed: float = 1.0):
-    audios = tts.generate(
-        text=text,
-        language="ta",
-        voice_clone_prompt=seg_prompt,
-        num_step=32,
-        speed=speed,
-    )
-    raw_wav = audios[0]
-    if isinstance(raw_wav, torch.Tensor):
-        return raw_wav.detach().cpu().numpy().squeeze()
-    return np.asarray(raw_wav, dtype="float32").squeeze()
+async def _edge_tts_save(text: str, voice: str, out_mp3: Path, rate: str = "+0%"):
+    comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+    await comm.save(str(out_mp3))
 
 
-def synthesize_and_mix(segments, prompts, vocals_wav: Path, no_vocals_wav: Path, work_dir: Path):
+def generate_edge_wav(text: str, voice: str, work_dir: Path, tag: str, bg_sr: int, rate: str = "+0%"):
+    mp3_path = work_dir / f"{tag}.mp3"
+    wav_path = work_dir / f"{tag}.wav"
+    asyncio.run(_edge_tts_save(text, voice, mp3_path, rate=rate))
+    run_cmd(["ffmpeg", "-y", "-i", str(mp3_path), "-ac", "2", "-ar", str(bg_sr), str(wav_path)])
+    clip, _ = sf.read(str(wav_path), dtype="float32")
+    if clip.ndim == 1:
+        clip = np.stack([clip, clip], axis=-1)
+    return clip
+
+
+def synthesize_and_mix(segments, speaker_voices, vocals_wav: Path, no_vocals_wav: Path, work_dir: Path):
     bg, bg_sr = sf.read(str(no_vocals_wav), dtype="float32")
     if bg.ndim == 1:
         bg = np.stack([bg, bg], axis=-1)
@@ -358,8 +373,6 @@ def synthesize_and_mix(segments, prompts, vocals_wav: Path, no_vocals_wav: Path,
         vocals_audio = vocals_audio.mean(axis=1)
 
     dub_track = np.zeros_like(bg, dtype="float32")
-    tts = MODELS["tts"]
-    tts_sr = getattr(tts, "sampling_rate", 24000)
 
     for s in segments:
         text = re.sub(r"\[[^\]]+\]", "", s["tamil"] or "").strip()
@@ -371,25 +384,16 @@ def synthesize_and_mix(segments, prompts, vocals_wav: Path, no_vocals_wav: Path,
         v_end = min(len(vocals_audio), int(s["end"] * vocals_sr))
         orig_clip = vocals_audio[v_start:v_end]
 
-        seg_prompt = prompts[s["speaker"]]
-        wav = generate_tts_wav(tts, text, seg_prompt, speed=1.0)
-        actual_dur = len(wav) / float(tts_sr)
+        voice = speaker_voices[s["speaker"]]
+        clip = generate_edge_wav(text, voice, work_dir, f"seg_{s['id']}", bg_sr, rate="+0%")
+        actual_dur = len(clip) / float(bg_sr)
 
         if actual_dur > target_dur * 1.15:
-            speed = min(1.25, actual_dur / target_dur)
-            wav = generate_tts_wav(tts, text, seg_prompt, speed=speed)
-            actual_dur = len(wav) / float(tts_sr)
+            pct = min(25, int(round(((actual_dur / target_dur) - 1.0) * 100)))
+            clip = generate_edge_wav(text, voice, work_dir, f"seg_{s['id']}_fast", bg_sr, rate=f"+{pct}%")
+            actual_dur = len(clip) / float(bg_sr)
 
-        print(f"[seg {s['id']}] {s['speaker']} | target={target_dur:.2f}s actual={actual_dur:.2f}s | text={text}")
-
-        seg_wav = work_dir / f"seg_{s['id']}.wav"
-        sf.write(str(seg_wav), wav, tts_sr)
-
-        resampled = work_dir / f"seg_{s['id']}_rs.wav"
-        run_cmd(["ffmpeg", "-y", "-i", str(seg_wav), "-ac", "2", "-ar", str(bg_sr), str(resampled)])
-        clip, _ = sf.read(str(resampled), dtype="float32")
-        if clip.ndim == 1:
-            clip = np.stack([clip, clip], axis=-1)
+        print(f"[seg {s['id']}] {s['speaker']} ({voice}) | target={target_dur:.2f}s actual={actual_dur:.2f}s | text={text}")
 
         if len(orig_clip) > 0:
             orig_rms = float(np.sqrt(np.mean(orig_clip ** 2)))
@@ -456,8 +460,8 @@ def handler(job):
                     s["text"] = apply_replacements(s["text"], replace_rules)
 
             segments = translate_segments(segments, api_key=or_key, model=or_model, window_size=10)
-            prompts = build_speaker_prompts(segments, vocals_wav, no_vocals_wav, work_dir)
-            mixed_wav = synthesize_and_mix(segments, prompts, vocals_wav, no_vocals_wav, work_dir)
+            speaker_voices = assign_speaker_voices(segments, vocals_wav)
+            mixed_wav = synthesize_and_mix(segments, speaker_voices, vocals_wav, no_vocals_wav, work_dir)
 
             out_mp4 = work_dir / "output_tamil.mp4"
             run_cmd([
