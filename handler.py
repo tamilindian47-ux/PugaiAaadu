@@ -353,9 +353,12 @@ async def _edge_tts_save(text: str, voice: str, out_mp3: Path, rate: str = "+0%"
 
 
 def generate_edge_wav(text: str, voice: str, work_dir: Path, tag: str, bg_sr: int, rate: str = "+0%"):
+    from concurrent.futures import ThreadPoolExecutor
+
     mp3_path = work_dir / f"{tag}.mp3"
     wav_path = work_dir / f"{tag}.wav"
-    asyncio.run(_edge_tts_save(text, voice, mp3_path, rate=rate))
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        ex.submit(asyncio.run, _edge_tts_save(text, voice, mp3_path, rate=rate)).result()
     run_cmd(["ffmpeg", "-y", "-i", str(mp3_path), "-ac", "2", "-ar", str(bg_sr), str(wav_path)])
     clip, _ = sf.read(str(wav_path), dtype="float32")
     if clip.ndim == 1:
