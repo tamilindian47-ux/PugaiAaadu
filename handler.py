@@ -32,8 +32,8 @@ FEMALE_TAMIL_DESCRIPTIONS = [
     "Kavitha speaks in a lively, natural, conversational tone at a moderate pace with very clear studio-quality audio and no background noise.",
 ]
 MALE_TAMIL_DESCRIPTIONS = [
-    "A male speaker delivers natural, expressive, conversational speech with a warm lower pitch at a moderate pace in a very clear studio-quality recording with no background noise.",
-    "A young male speaker delivers lively, casual, conversational speech at a moderate pace in a very clear studio-quality recording with no background noise.",
+    "Harish speaks in a natural, expressive, conversational tone at a moderate pace with very clear studio-quality audio and no background noise.",
+    "Prakash speaks in a lively, casual, conversational tone at a moderate pace with very clear studio-quality audio and no background noise.",
 ]
 
 SYSTEM_PROMPT = """You are an English-to-Tamil movie dialogue translator.
