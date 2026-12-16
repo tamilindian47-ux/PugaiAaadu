@@ -310,26 +310,15 @@ def synthesize_and_mix(segments, prompts, vocals_wav: Path, no_vocals_wav: Path,
         v_end = min(len(vocals_audio), int(s["end"] * vocals_sr))
         orig_clip = vocals_audio[v_start:v_end]
 
-        if target_dur >= 2.5 and len(orig_clip) >= int(2.5 * vocals_sr):
-            seg_ref_path = work_dir / f"ref_seg_{s['id']}.wav"
-            sf.write(str(seg_ref_path), orig_clip[: int(10.0 * vocals_sr)], vocals_sr)
-            seg_prompt = tts.create_voice_clone_prompt(
-                ref_audio=str(seg_ref_path),
-                ref_text=s["text"],
-            )
-        else:
-            seg_prompt = prompts[s["speaker"]]
+        seg_prompt = prompts[s["speaker"]]
 
-        gen_kwargs = {
-            "text": text,
-            "language": "ta",
-            "voice_clone_prompt": seg_prompt,
-            "num_step": 32,
-        }
-        if target_dur >= 1.0:
-            gen_kwargs["duration"] = target_dur
-
-        audios = tts.generate(**gen_kwargs)
+        audios = tts.generate(
+            text=text,
+            language="ta",
+            voice_clone_prompt=seg_prompt,
+            num_step=32,
+            speed=1.0,
+        )
         raw_wav = audios[0]
         if isinstance(raw_wav, torch.Tensor):
             wav = raw_wav.detach().cpu().numpy().squeeze()
