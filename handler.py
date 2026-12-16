@@ -1,4 +1,3 @@
-import asyncio
 import base64
 import gc
 import json
@@ -11,30 +10,30 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-import edge_tts
 import numpy as np
 import runpod
 import soundfile as sf
 import torch
 from faster_whisper import WhisperModel
+from parler_tts import ParlerTTSForConditionalGeneration
 from sklearn.cluster import AgglomerativeClustering
 from speechbrain.inference.speaker import EncoderClassifier
+from transformers import AutoTokenizer
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 MODELS = {}
 
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-3.8-flash")
+PARLER_MODEL_ID = "ai4bharat/indic-parler-tts"
 
-FEMALE_TAMIL_VOICES = [
-    "ta-IN-PallaviNeural",
-    "ta-MY-KaniNeural",
-    "ta-LK-SaranyaNeural",
+FEMALE_TAMIL_DESCRIPTIONS = [
+    "Jaya speaks in a natural, expressive, conversational tone at a moderate pace with very clear studio-quality audio and no background noise.",
+    "Kavitha speaks in a lively, natural, conversational tone at a moderate pace with very clear studio-quality audio and no background noise.",
 ]
-MALE_TAMIL_VOICES = [
-    "ta-IN-ValluvarNeural",
-    "ta-MY-SuryaNeural",
-    "ta-LK-KumarNeural",
+MALE_TAMIL_DESCRIPTIONS = [
+    "A male speaker delivers natural, expressive, conversational speech with a warm lower pitch at a moderate pace in a very clear studio-quality recording with no background noise.",
+    "A young male speaker delivers lively, casual, conversational speech at a moderate pace in a very clear studio-quality recording with no background noise.",
 ]
 
 SYSTEM_PROMPT = """You are an English-to-Tamil movie dialogue translator.
@@ -78,6 +77,13 @@ def load_models():
         savedir="/tmp/models/ecapa",
         run_opts={"device": DEVICE},
     )
+
+    print(f"[init] Loading {PARLER_MODEL_ID}...")
+    parler_model = ParlerTTSForConditionalGeneration.from_pretrained(PARLER_MODEL_ID).to(DEVICE)
+    parler_model.eval()
+    MODELS["tts"] = parler_model
+    MODELS["tts_tok"] = AutoTokenizer.from_pretrained(PARLER_MODEL_ID)
+    MODELS["tts_desc_tok"] = AutoTokenizer.from_pretrained(parler_model.config.text_encoder._name_or_path)
 
     MODELS["ready"] = True
     print("[init] All models loaded.")
@@ -316,7 +322,7 @@ def estimate_pitch_hz(clip: np.ndarray, sr: int) -> float:
     return float(np.median(pitches)) if pitches else 140.0
 
 
-def assign_speaker_voices(segments, vocals_wav: Path):
+def assign_speaker_descriptions(segments, vocals_wav: Path):
     audio, sr = sf.read(str(vocals_wav), dtype="float32")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
@@ -325,7 +331,7 @@ def assign_speaker_voices(segments, vocals_wav: Path):
     for s in segments:
         by_speaker.setdefault(s["speaker"], []).append(s)
 
-    voices = {}
+    descriptions = {}
     f_idx = 0
     m_idx = 0
     for spk, segs in sorted(by_speaker.items()):
@@ -338,35 +344,35 @@ def assign_speaker_voices(segments, vocals_wav: Path):
         sample = np.concatenate(clips) if clips else np.zeros(1, dtype="float32")
         pitch = estimate_pitch_hz(sample, sr)
         if pitch >= 165.0:
-            voices[spk] = FEMALE_TAMIL_VOICES[f_idx % len(FEMALE_TAMIL_VOICES)]
+            descriptions[spk] = FEMALE_TAMIL_DESCRIPTIONS[f_idx % len(FEMALE_TAMIL_DESCRIPTIONS)]
             f_idx += 1
         else:
-            voices[spk] = MALE_TAMIL_VOICES[m_idx % len(MALE_TAMIL_VOICES)]
+            descriptions[spk] = MALE_TAMIL_DESCRIPTIONS[m_idx % len(MALE_TAMIL_DESCRIPTIONS)]
             m_idx += 1
-        print(f"[voice] {spk}: pitch={pitch:.1f}Hz -> {voices[spk]}")
-    return voices
+        print(f"[voice] {spk}: pitch={pitch:.1f}Hz -> {descriptions[spk][:45]}...")
+    return descriptions
 
 
-async def _edge_tts_save(text: str, voice: str, out_mp3: Path, rate: str = "+0%"):
-    comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
-    await comm.save(str(out_mp3))
+def generate_parler_wav(text: str, description: str):
+    tts = MODELS["tts"]
+    tok = MODELS["tts_tok"]
+    desc_tok = MODELS["tts_desc_tok"]
+
+    desc_inputs = desc_tok(description, return_tensors="pt").to(DEVICE)
+    prompt_inputs = tok(text, return_tensors="pt").to(DEVICE)
+
+    with torch.no_grad():
+        generation = tts.generate(
+            input_ids=desc_inputs.input_ids,
+            attention_mask=desc_inputs.attention_mask,
+            prompt_input_ids=prompt_inputs.input_ids,
+            prompt_attention_mask=prompt_inputs.attention_mask,
+        )
+    wav = generation.detach().cpu().numpy().squeeze().astype(np.float32)
+    return wav, tts.config.sampling_rate
 
 
-def generate_edge_wav(text: str, voice: str, work_dir: Path, tag: str, bg_sr: int, rate: str = "+0%"):
-    from concurrent.futures import ThreadPoolExecutor
-
-    mp3_path = work_dir / f"{tag}.mp3"
-    wav_path = work_dir / f"{tag}.wav"
-    with ThreadPoolExecutor(max_workers=1) as ex:
-        ex.submit(asyncio.run, _edge_tts_save(text, voice, mp3_path, rate=rate)).result()
-    run_cmd(["ffmpeg", "-y", "-i", str(mp3_path), "-ac", "2", "-ar", str(bg_sr), str(wav_path)])
-    clip, _ = sf.read(str(wav_path), dtype="float32")
-    if clip.ndim == 1:
-        clip = np.stack([clip, clip], axis=-1)
-    return clip
-
-
-def synthesize_and_mix(segments, speaker_voices, vocals_wav: Path, no_vocals_wav: Path, work_dir: Path):
+def synthesize_and_mix(segments, speaker_descs, vocals_wav: Path, no_vocals_wav: Path, work_dir: Path):
     bg, bg_sr = sf.read(str(no_vocals_wav), dtype="float32")
     if bg.ndim == 1:
         bg = np.stack([bg, bg], axis=-1)
@@ -387,16 +393,26 @@ def synthesize_and_mix(segments, speaker_voices, vocals_wav: Path, no_vocals_wav
         v_end = min(len(vocals_audio), int(s["end"] * vocals_sr))
         orig_clip = vocals_audio[v_start:v_end]
 
-        voice = speaker_voices[s["speaker"]]
-        clip = generate_edge_wav(text, voice, work_dir, f"seg_{s['id']}", bg_sr, rate="+0%")
-        actual_dur = len(clip) / float(bg_sr)
+        desc = speaker_descs[s["speaker"]]
+        wav, tts_sr = generate_parler_wav(text, desc)
+        actual_dur = len(wav) / float(tts_sr)
 
+        seg_wav = work_dir / f"seg_{s['id']}.wav"
+        sf.write(str(seg_wav), wav, tts_sr)
+
+        resampled = work_dir / f"seg_{s['id']}_rs.wav"
+        ff_cmd = ["ffmpeg", "-y", "-i", str(seg_wav)]
         if actual_dur > target_dur * 1.15:
-            pct = min(25, int(round(((actual_dur / target_dur) - 1.0) * 100)))
-            clip = generate_edge_wav(text, voice, work_dir, f"seg_{s['id']}_fast", bg_sr, rate=f"+{pct}%")
-            actual_dur = len(clip) / float(bg_sr)
+            tempo = min(1.25, actual_dur / target_dur)
+            ff_cmd += ["-filter:a", f"atempo={tempo:.3f}"]
+        ff_cmd += ["-ac", "2", "-ar", str(bg_sr), str(resampled)]
+        run_cmd(ff_cmd)
 
-        print(f"[seg {s['id']}] {s['speaker']} ({voice}) | target={target_dur:.2f}s actual={actual_dur:.2f}s | text={text}")
+        print(f"[seg {s['id']}] {s['speaker']} | target={target_dur:.2f}s actual={actual_dur:.2f}s | text={text}")
+
+        clip, _ = sf.read(str(resampled), dtype="float32")
+        if clip.ndim == 1:
+            clip = np.stack([clip, clip], axis=-1)
 
         if len(orig_clip) > 0:
             orig_rms = float(np.sqrt(np.mean(orig_clip ** 2)))
@@ -463,8 +479,8 @@ def handler(job):
                     s["text"] = apply_replacements(s["text"], replace_rules)
 
             segments = translate_segments(segments, api_key=or_key, model=or_model, window_size=10)
-            speaker_voices = assign_speaker_voices(segments, vocals_wav)
-            mixed_wav = synthesize_and_mix(segments, speaker_voices, vocals_wav, no_vocals_wav, work_dir)
+            speaker_descs = assign_speaker_descriptions(segments, vocals_wav)
+            mixed_wav = synthesize_and_mix(segments, speaker_descs, vocals_wav, no_vocals_wav, work_dir)
 
             out_mp4 = work_dir / "output_tamil.mp4"
             run_cmd([
