@@ -286,22 +286,47 @@ def translate_segments(segments, api_key: str, model: str, window_size=10):
     return segments
 
 
-def build_speaker_prompts(segments, vocals_wav: Path, work_dir: Path):
+def build_speaker_prompts(segments, vocals_wav: Path, no_vocals_wav: Path, work_dir: Path):
     audio, sr = sf.read(str(vocals_wav), dtype="float32")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
+
+    bg, bg_sr = sf.read(str(no_vocals_wav), dtype="float32")
+    if bg.ndim > 1:
+        bg = bg.mean(axis=1)
 
     by_speaker = {}
     for s in segments:
         by_speaker.setdefault(s["speaker"], []).append(s)
 
+    def clarity_score(seg):
+        dur = min(seg["end"] - seg["start"], 8.0)
+        s_idx = max(0, int(seg["start"] * sr))
+        e_idx = min(len(audio), int((seg["start"] + dur) * sr))
+        v_clip = audio[s_idx:e_idx]
+        if len(v_clip) == 0:
+            return -1.0
+        v_rms = float(np.sqrt(np.mean(v_clip ** 2)))
+        if v_rms < 1e-4:
+            return -1.0
+
+        bs_idx = max(0, int(seg["start"] * bg_sr))
+        be_idx = min(len(bg), int((seg["start"] + dur) * bg_sr))
+        b_clip = bg[bs_idx:be_idx]
+        b_rms = float(np.sqrt(np.mean(b_clip ** 2))) if len(b_clip) > 0 else 0.0
+
+        return (v_rms / (b_rms + 1e-4)) * min(dur, 6.0)
+
     prompts = {}
     for spk, segs in by_speaker.items():
-        best = max(segs, key=lambda x: min(x["end"] - x["start"], 10.0))
+        candidates = [s for s in segs if (s["end"] - s["start"]) >= 2.5] or segs
+        best = max(candidates, key=clarity_score)
+        best_dur = min(best["end"] - best["start"], 8.0)
         s_idx = max(0, int(best["start"] * sr))
-        e_idx = min(len(audio), int(min(best["end"], best["start"] + 10.0) * sr))
+        e_idx = min(len(audio), int((best["start"] + best_dur) * sr))
         ref_path = work_dir / f"ref_{spk}.wav"
         sf.write(str(ref_path), audio[s_idx:e_idx], sr)
+        print(f"[ref] {spk}: seg {best['id']} ({best_dur:.2f}s, score={clarity_score(best):.2f})")
         prompts[spk] = MODELS["tts"].create_voice_clone_prompt(
             ref_audio=str(ref_path),
             ref_text=best["text"],
@@ -431,7 +456,7 @@ def handler(job):
                     s["text"] = apply_replacements(s["text"], replace_rules)
 
             segments = translate_segments(segments, api_key=or_key, model=or_model, window_size=10)
-            prompts = build_speaker_prompts(segments, vocals_wav, work_dir)
+            prompts = build_speaker_prompts(segments, vocals_wav, no_vocals_wav, work_dir)
             mixed_wav = synthesize_and_mix(segments, prompts, vocals_wav, no_vocals_wav, work_dir)
 
             out_mp4 = work_dir / "output_tamil.mp4"
