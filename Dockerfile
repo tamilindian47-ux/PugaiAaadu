@@ -21,7 +21,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /app/requirements.txt && \
     pip install --no-cache-dir --upgrade torchaudio bitsandbytes accelerate && \
     pip uninstall -y torchvision && \
-    python3 -c "import torch, torchaudio, faster_whisper, demucs, bitsandbytes, runpod; from omnivoice import OmniVoice; from speechbrain.inference.speaker import EncoderClassifier; from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig; print('ALL IMPORTS OK:', torch.__version__, torchaudio.__version__)"
+    python3 -c "import torch, torchaudio, faster_whisper, demucs, edge_tts, runpod; from speechbrain.inference.speaker import EncoderClassifier; print('ALL IMPORTS OK:', torch.__version__, torchaudio.__version__)"
 
 COPY entrypoint.sh /app/entrypoint.sh
 COPY handler.py /app/handler.py
