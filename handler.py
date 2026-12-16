@@ -25,7 +25,7 @@ MODELS = {}
 
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-3.8-flash")
-PARLER_MODEL_ID = "ai4bharat/indic-parler-tts"
+PARLER_MODEL_ID = "naklitechie/indic-parler-tts"
 
 FEMALE_TAMIL_DESCRIPTIONS = [
     "Jaya speaks in a natural, expressive, conversational tone at a moderate pace with very clear studio-quality audio and no background noise.",
