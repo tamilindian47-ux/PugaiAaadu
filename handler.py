@@ -25,27 +25,21 @@ MODELS = {}
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-3.8-flash")
 
-SYSTEM_PROMPT = """You are translating English movie dialogue into RAW, VULGAR, 18+ CHENNAI STREET TAMIL.
-CRITICAL RULES:
-1. NO TANGLISH. ZERO ENGLISH WORDS. Do not write English words in Tamil script (No 'ஹாட்', 'செக்ஸ்', 'ஃபக்', 'மூட்', 'ரெடி').
-2. USE LOCAL DIRTY SLANG. Do not be polite. Use pure Tamil street slang (e.g., 'வெறி', 'நாட்டுக்கட்ட', 'வச்சு செய்யணும்', 'கெத்து', 'செம', 'சக்கு').
-3. NEVER use formal/dictionary Tamil. Drop formal suffixes (use 'பண்றேன்' not 'பண்ணுகிறேன்', 'வாடி' not 'வா').
-4. Keep each Tamil line roughly the same spoken length as the English line.
-5. Respect speaker tags like (SPEAKER_00) for pronouns, but do NOT include speaker tags in your output.
-6. Preserve emotional punctuation (!, ?, ...) and insert [laughter], [sigh], or [gasp] where it fits.
-7. Keep the exact [ID] numbers. Output ONLY one line per input: [ID] Tamil translation
+SYSTEM_PROMPT = """You are an English-to-Tamil movie dialogue translator.
+Translate the given numbered English movie lines into natural, conversational spoken Tamil (கொடுந்தமிழ்) that sounds like real people talking in a movie, NOT formal news-anchor Tamil.
+Rules:
+- Avoid Tanglish where natural spoken Tamil exists; drop formal/dictionary suffixes (use 'பண்றேன்' not 'பண்ணுகிறேன்', 'வாடி' not 'வா').
+- Match the exact tone, emotion, and colloquial street slang of the original line.
+- Keep each Tamil line roughly the same spoken length as the English line.
+- Respect speaker tags like (SPEAKER_00) so pronouns stay consistent, but do NOT include speaker tags in your output.
+- Preserve emotional punctuation (!, ?, ...) and insert [laughter], [sigh], or [gasp] where it fits.
+- Keep the exact [ID] numbers. Output ONLY one line per input in this exact format: [ID] Tamil translation
+- Do NOT output JSON, markdown, or explanations."""
 
-EXAMPLES OF RAW SLANG (NO ENGLISH):
-English: [0] You look so hot.
-Bad (Tanglish): [0] நீ ரொம்ப ஹாட் ஆக இருக்க.
-Bad (Polite): [0] நீ மிகவும் அழகாக இருக்கிறாய்.
-Good (Raw Slang): [0] பாக்க சும்மா நாட்டுக்கட்ட மாதிரி இருக்க டி.
-English: [1] I want to f**k you.
-Good (Raw Slang): [1] உன்ன சும்மா வச்சு செய்யணும் போல இருக்கு.
-English: [2] I am horny.
-Good (Raw Slang): [2] எனக்கு செம வெறியாகுது.
-English: [3] Come here baby.
-Good (Raw Slang): [3] இங்க வாடி என் செல்லம்."""
+FUZZY_MAP = {
+    "a": "a4@*", "e": "e3*", "i": "i1l!|*", "l": "l1i|", "o": "o0*",
+    "s": "s5$", "b": "b8", "g": "g9q", "u": "u*v", "z": "z2",
+}
 
 
 def run_cmd(cmd):
@@ -154,6 +148,41 @@ def transcribe_and_diarize(vocals_wav: Path, work_dir: Path):
     return segments
 
 
+def parse_replacements(raw: str):
+    rules = []
+    for pair in (raw or "").split(","):
+        if "=" not in pair:
+            continue
+        left, right = pair.split("=", 1)
+        froms = [s.strip() for s in left.split("|") if s.strip()]
+        to = right.strip()
+        if froms:
+            rules.append((froms, to))
+    return rules
+
+
+def build_fuzzy_pattern(term: str) -> str:
+    out = []
+    for ch in term.lower():
+        if ch in FUZZY_MAP:
+            out.append(f"[{re.escape(FUZZY_MAP[ch])}]")
+        elif ch.isspace():
+            out.append(r"\s+")
+        else:
+            out.append(re.escape(ch))
+    return "".join(out)
+
+
+def apply_replacements(text: str, rules) -> str:
+    jobs = [(f, to) for froms, to in rules for f in froms]
+    jobs.sort(key=lambda x: len(x[0]), reverse=True)
+    out = text
+    for frm, to in jobs:
+        pattern = r"(?<![A-Za-z0-9])" + build_fuzzy_pattern(frm) + r"(?![A-Za-z0-9])"
+        out = re.sub(pattern, lambda _: to, out, flags=re.IGNORECASE)
+    return out
+
+
 def call_openrouter(dialogue: str, api_key: str, model: str) -> str:
     if not api_key:
         raise RuntimeError("Missing 'openrouter_api_key' in input or OPENROUTER_API_KEY env var.")
@@ -200,6 +229,7 @@ def call_openrouter(dialogue: str, api_key: str, model: str) -> str:
 def translate_segments(segments, api_key: str, model: str, window_size=60):
     translated = {}
     fallback_count = 0
+    last_raw = ""
 
     for start in range(0, len(segments), window_size):
         batch = segments[start : start + window_size]
@@ -207,9 +237,10 @@ def translate_segments(segments, api_key: str, model: str, window_size=60):
             f'[{s["id"]}] ({s["speaker"]}) {s["text"]}' for s in batch
         )
         raw = call_openrouter(dialogue, api_key, model)
+        last_raw = raw
 
         for line in raw.splitlines():
-            m = re.match(r"^\s*\[(\d+)\]\s*(.+)$", line)
+            m = re.match(r"^\s*[\*\-]*\s*\[?(\d+)\]?[\.\:\)\*]*\s*(.+)$", line)
             if m:
                 seg_id = int(m.group(1))
                 text = re.sub(r"^[\(\[]SPEAKER_\d+[\)\]]\s*", "", m.group(2)).strip()
@@ -223,6 +254,11 @@ def translate_segments(segments, api_key: str, model: str, window_size=60):
                 fallback_count += 1
 
     print(f"[translate] Done: {len(segments) - fallback_count}/{len(segments)} translated.")
+    if fallback_count == len(segments):
+        raise RuntimeError(
+            f"0/{len(segments)} segments translated. Model='{model}'. RAW:\n{last_raw[:1000]}"
+        )
+
     for s in segments:
         s["tamil"] = translated[s["id"]]
     return segments
@@ -363,6 +399,7 @@ def handler(job):
 
         or_key = inp.get("openrouter_api_key") or OPENROUTER_API_KEY
         or_model = inp.get("openrouter_model") or OPENROUTER_MODEL
+        replace_rules = parse_replacements(inp.get("replace_rules", ""))
 
         with tempfile.TemporaryDirectory() as tmp:
             work_dir = Path(tmp)
@@ -376,6 +413,10 @@ def handler(job):
             segments = transcribe_and_diarize(vocals_wav, work_dir)
             if not segments:
                 return {"error": "No speech detected in video."}
+
+            if replace_rules:
+                for s in segments:
+                    s["text"] = apply_replacements(s["text"], replace_rules)
 
             segments = translate_segments(segments, api_key=or_key, model=or_model)
             prompts = build_speaker_prompts(segments, vocals_wav, work_dir)
