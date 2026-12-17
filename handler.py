@@ -28,12 +28,12 @@ OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-3.8-flash")
 PARLER_MODEL_ID = "naklitechie/indic-parler-tts"
 
 FEMALE_TAMIL_DESCRIPTIONS = [
-    "Jaya speaks in a natural, expressive, conversational tone at a moderate pace with very clear studio-quality audio and no background noise.",
-    "Kavitha speaks in a lively, natural, conversational tone at a moderate pace with very clear studio-quality audio and no background noise.",
+    "Jaya delivers a very expressive and animated speech with a natural conversational rhythm and moderate speed. The recording is of very high quality, with the speaker's voice sounding clear and very close up.",
+    "Kavitha delivers an expressive and animated speech with a lively conversational tone and moderate speed. The recording is of very high quality, with the speaker's voice sounding clear and very close up.",
 ]
 MALE_TAMIL_DESCRIPTIONS = [
-    "Harish speaks in a natural, expressive, conversational tone at a moderate pace with very clear studio-quality audio and no background noise.",
-    "Prakash speaks in a lively, casual, conversational tone at a moderate pace with very clear studio-quality audio and no background noise.",
+    "A male speaker delivers a very expressive and animated speech with a natural conversational rhythm and moderate speed. The recording is of very high quality, with the speaker's voice sounding clear and very close up.",
+    "A male speaker with a slightly deeper voice delivers an expressive and animated speech with a lively conversational tone and moderate speed. The recording is of very high quality, with the speaker's voice sounding clear and very close up.",
 ]
 
 SYSTEM_PROMPT = """You are an English-to-Tamil movie dialogue translator.
@@ -369,6 +369,8 @@ def generate_parler_wav(text: str, description: str):
             attention_mask=desc_inputs.attention_mask,
             prompt_input_ids=prompt_inputs.input_ids,
             prompt_attention_mask=prompt_inputs.attention_mask,
+            do_sample=True,
+            temperature=0.95,
         )
     wav = generation.detach().cpu().numpy().squeeze().astype(np.float32)
     return wav, tts.config.sampling_rate
@@ -404,7 +406,7 @@ def synthesize_and_mix(segments, speaker_descs, vocals_wav: Path, no_vocals_wav:
 
         resampled = work_dir / f"seg_{s['id']}_rs.wav"
         ff_cmd = ["ffmpeg", "-y", "-i", str(seg_wav)]
-        if actual_dur > target_dur * 1.15:
+        if actual_dur > target_dur * 1.25:
             tempo = min(1.25, actual_dur / target_dur)
             ff_cmd += ["-filter:a", f"atempo={tempo:.3f}"]
         ff_cmd += ["-ac", "2", "-ar", str(bg_sr), str(resampled)]
